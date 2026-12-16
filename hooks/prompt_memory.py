@@ -20,7 +20,18 @@ try:
     print("MEMORY CHECK (owner's standing order): before answering, update what changed: project memory files + MEMORY.md, "
           "logger goal/log/heartbeat, and the SUPREME MEMORY (logger state_set/state_del): schedules local "
           "(list_scheduled_tasks) and cloud (RemoteTrigger list), jobs (jobs.py ls), accounts, repos, standing facts. "
-          f"Account now: {logger.account() or '?'}. Supreme memory holds: {held}.")
+          f"Supreme memory holds: {held}.")
+    now = logger.account()   # owner's order 2026-12-16: the account in use, by his name for it, with every prompt
+    mark = os.path.join(os.path.dirname(os.path.abspath(__file__)), "last-account")
+    before = open(mark, encoding="utf-8").read().strip() if os.path.exists(mark) else now
+    print(f"ACCOUNT NOW: {logger.account_name(now)} ({now or '?'}).")
+    if now and before != now:
+        print(f"ACCOUNT CHANGED: {logger.account_name(before)} -> {logger.account_name(now)}. Run the /switch skill now "
+              "(Skill tool, skill 'switch'), before anything else; messages from before the switch may be hidden.")
+        logger.log_write(f"account changed: {logger.account_name(before)} -> {logger.account_name(now)}", tags="account")
+    if now:
+        with open(mark, "w", encoding="utf-8") as f: f.write(now)
+
 except Exception as e:
     print(f"MEMORY CHECK: update memory, schedules and logger state (logger unreadable: {type(e).__name__})")
 

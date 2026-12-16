@@ -174,9 +174,18 @@ def goal_done(goal):
 
 
 def account():
-    """which Claude account this PC is signed into now (its e-mail), from ~/.claude.json"""
+    """which Claude account this session runs on (its e-mail): the app sets CLAUDE_CODE_USER_EMAIL for each session;
+    ~/.claude.json (the terminal's last sign-in) only when that is missing, since it goes stale when the app switches"""
+    if os.environ.get("CLAUDE_CODE_USER_EMAIL"): return os.environ["CLAUDE_CODE_USER_EMAIL"]
     try: return (json.loads((Path.home() / ".claude.json").read_text(encoding="utf-8")).get("oauthAccount") or {}).get("emailAddress", "")
     except Exception: return ""
+
+
+def account_name(email=None):
+    """the owner's name for an account (logger state kind=accountname, key=e-mail), else the e-mail itself"""
+    email = email if email is not None else account()
+    try: return (state_get("accountname", email) or [{}])[0].get("value") or email or "?"
+    except Exception: return email or "?"
 
 
 def state_set(kind, key, value, session=None):
