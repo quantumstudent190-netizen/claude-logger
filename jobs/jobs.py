@@ -1,6 +1,10 @@
 """Detached job runner + registry: jobs keep running if Claude Code is closed; Claude only watches.
   jobs.py run NAME --goal N [--cwd DIR] [--low] -- COMMAND...   start detached (own process group, no Claude parent), log + exit
                                                         file; N = the open logger goal it serves (required: no job without a goal)
+      --low = a heavy job, run at low priority through the smart queue: one heavy job always runs; more start only
+      while the PC's CPU, RAM and GPU all stay under 90% (the 90th percentile of the last 30 s, the owner's own use,
+      e.g. a game, included); when the PC gets busier than that, the newest heavy jobs pause until it calms down.
+  jobs.py load                                          the PC's load now, as the queue sees it
   jobs.py ls [--all]                                    every job and its state (running / done / failed / lost)
   jobs.py status NAME                                   details and the log's last lines
   jobs.py tail NAME [N]                                 last N log lines
@@ -28,26 +32,55 @@ def open_goals():
 
 
 def load():
-    try:
-        return json.loads(REG.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
+    for _ in range(50):   # (a writer may be replacing the file this instant: read again, never mistake it for empty)
+        try:
+            return json.loads(REG.read_text(encoding="utf-8")) if REG.exists() else {}
+        except (OSError, ValueError):
+            time.sleep(0.1)
+    raise SystemExit(f"{REG} can not be read")
+
+
+class _Lock:
+    """one writer of the registry at a time (many queued jobs write their state)"""
+    def __enter__(s):
+        HOME.mkdir(parents=True, exist_ok=True)
+        s.f = open(HOME / "registry.lock", "a+")
+        if os.name == "nt":
+            import msvcrt
+            while True:
+                try: s.f.seek(0); msvcrt.locking(s.f.fileno(), msvcrt.LK_LOCK, 1); break
+                except OSError: pass
+        else:
+            import fcntl; fcntl.flock(s.f, fcntl.LOCK_EX)
+    def __exit__(s, *e):
+        if os.name == "nt":
+            import msvcrt; s.f.seek(0); msvcrt.locking(s.f.fileno(), msvcrt.LK_UNLCK, 1)
+        s.f.close()
 
 
 def save(r):
     HOME.mkdir(parents=True, exist_ok=True)
-    tmp = REG.with_suffix(".tmp"); tmp.write_text(json.dumps(r, indent=1), encoding="utf-8"); os.replace(tmp, REG)
+    tmp = REG.with_suffix(f".{os.getpid()}.tmp"); tmp.write_text(json.dumps(r, indent=1), encoding="utf-8")
+    for _ in range(50):
+        try: os.replace(tmp, REG); return
+        except PermissionError: time.sleep(0.1)   # (Windows: a reader holds it open this instant)
+    raise SystemExit(f"{REG} can not be written")
+
+
+def update(name, **kw):
+    """change one job's entry, read and written under the lock"""
+    with _Lock():
+        r = load()
+        if name in r: r[name].update(kw); save(r)
 
 
 def alive(pid):
     if not pid:
         return False
-    if os.name == "nt":
-        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True).stdout
-        return str(pid) in out
+    import psutil   # (asks Windows directly: no helper program, so no window ever opens)
     try:
-        os.kill(pid, 0); return True
-    except OSError:
+        return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+    except psutil.Error:
         return False
 
 
@@ -59,15 +92,79 @@ def state(name, j):
     return "running" if alive(j.get("pid")) else "lost (the runner died without an exit code)"
 
 
+LIMIT, CALM, WINDOW = float(os.environ.get("JOBS_LIMIT", 90)), float(os.environ.get("JOBS_CALM", 75)), 30   # % busy above which no new heavy job starts / paused ones resume below; seconds
+
+
+def gpu():
+    """% of the GPU's 3D engine in use (all programs), from Windows' own counters; 0 when they can not be read"""
+    if os.name != "nt": return 0.0
+    try:
+        row = subprocess.run(["typeperf", r"\GPU Engine(*engtype_3D)\Utilization Percentage", "-sc", "1"], capture_output=True, text=True, timeout=20, creationflags=0x08000000).stdout.splitlines()
+        vals = next(l for l in row if l.startswith('"') and not l.startswith('"(PDH')).split(",")[1:]
+        return min(100.0, sum(float(v.strip('"') or 0) for v in vals))
+    except Exception:
+        return 0.0
+
+
+def busy(seconds=WINDOW):
+    """the highest of CPU, RAM and GPU use, as the 90th percentile of samples over `seconds` (a short spike does not
+    count; a game running all along does)"""
+    import psutil
+    cpu, gp = [], []
+    end = time.time() + seconds
+    while time.time() < end:
+        cpu.append(psutil.cpu_percent(interval=2)); gp.append(gpu())
+    p90 = lambda xs: sorted(xs)[int(0.9 * (len(xs) - 1))]
+    return max(p90(cpu), psutil.virtual_memory().percent, p90(gp)), p90(cpu), psutil.virtual_memory().percent, p90(gp)
+
+
+def heavy_running(r, me):
+    """the other heavy jobs that are running now (not queued, not paused), oldest first"""
+    return sorted((n for n, j in r.items() if n != me and j.get("low") and j.get("child") and not j.get("paused") and state(n, j) == "running"),
+                  key=lambda n: r[n]["started"])
+
+
 def wrap(name):
     j = load()[name]
+    if j.get("low"):   # the smart queue: wait until this is the only heavy job, or the PC has room
+        update(name, queued=True)
+        while heavy_running(load(), name):
+            b = busy()
+            update(name, load=round(b[0]))
+            if b[0] < LIMIT and not any(load()[n].get("starting") for n in load() if n != name): break
+        update(name, queued=False, starting=True)
     log = open(HOME / f"{name}.log", "ab")
     flags = 0x00004000 if j.get("low") and os.name == "nt" else 0   # BELOW_NORMAL_PRIORITY_CLASS
-    p = subprocess.Popen(j["cmd"], shell=True, cwd=j["cwd"], stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, creationflags=flags)
-    r = load(); r[name]["child"] = p.pid; save(r)
-    code = p.wait()
+    p = subprocess.Popen(j["cmd"], shell=True, cwd=j["cwd"], stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, creationflags=flags | (0x08000000 if os.name == "nt" else 0))
+    update(name, child=p.pid)
+    if j.get("low"):
+        try: p.wait(timeout=WINDOW)
+        except subprocess.TimeoutExpired: pass
+        update(name, starting=False)   # (the next job measures the PC with this one running)
+        code = keep_cool(name, p)
+    else:
+        code = p.wait()
     (HOME / f"{name}.exit").write_text(str(code))
-    r = load(); r[name]["ended"] = time.strftime("%Y-%m-%d %H:%M:%S"); save(r)
+    update(name, ended=time.strftime("%Y-%m-%d %H:%M:%S"))
+
+
+def keep_cool(name, p):
+    """while the job runs: when the PC is busier than LIMIT and this is not the oldest heavy job, pause it (and all it
+    started) until the PC is under CALM again; the oldest heavy job always keeps going"""
+    import psutil
+    try: me = psutil.Process(p.pid)
+    except psutil.Error: return p.wait()   # (already ended)
+    while p.poll() is None:
+        b = busy(10)
+        r = load(); others = heavy_running(r, name); paused = r[name].get("paused")
+        oldest = not others or r[name]["started"] <= r[others[0]]["started"]
+        go = (not paused and b[0] > LIMIT and not oldest) or (paused and (b[0] < CALM or not others))
+        if go:
+            for q in [me, *me.children(recursive=True)]:
+                try: q.resume() if paused else q.suspend()
+                except psutil.Error: pass
+            update(name, paused=not paused, load=round(b[0]))
+    return p.wait()
 
 
 def main(a):
@@ -75,6 +172,8 @@ def main(a):
     if not a:
         print(__doc__); return 0
     c = a[0]
+    if c == "load":
+        b = busy(10); print(f"busy {b[0]:.0f}% (CPU {b[1]:.0f}%, RAM {b[2]:.0f}%, GPU {b[3]:.0f}%); new heavy jobs start under {LIMIT:.0f}%"); return 0
     if c == "_wrap":
         wrap(a[1]); return 0
     if c == "run":
@@ -89,27 +188,30 @@ def main(a):
         if not cmd: raise SystemExit("give the command after --")
         if goal is None or goal not in open_goals():
             raise SystemExit(f"every job serves an open goal: --goal N (open goals: {sorted(open_goals())}; set one with logger goal_set)")
-        r = load()
-        if name in r and state(name, r[name]) == "running": raise SystemExit(f"job {name} is still running")
-        for f in (HOME / f"{name}.exit", HOME / f"{name}.log"):
+        with _Lock():
+          r = load()
+          if name in r and state(name, r[name]) == "running": raise SystemExit(f"job {name} is still running")
+          for f in (HOME / f"{name}.exit", HOME / f"{name}.log"):
             if f.exists(): f.unlink()
-        r[name] = {"cmd": cmd, "cwd": cwd, "low": low, "goal": goal, "started": time.strftime("%Y-%m-%d %H:%M:%S"), "log": str(HOME / f"{name}.log")}
-        save(r)
+          r[name] = {"cmd": cmd, "cwd": cwd, "low": low, "goal": goal, "started": time.strftime("%Y-%m-%d %H:%M:%S"), "log": str(HOME / f"{name}.log")}
+          save(r)
         flags = 0
         if os.name == "nt":
             flags = 0x00000008 | 0x00000200 | 0x01000000   # DETACHED_PROCESS | NEW_PROCESS_GROUP | BREAKAWAY_FROM_JOB
         try:
-            p = subprocess.Popen([sys.executable, __file__, "_wrap", name], creationflags=flags, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+            p = subprocess.Popen([sys.executable, __file__, "_wrap", name], creationflags=flags, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=open(HOME / f"{name}.runner.log", "ab"), close_fds=True)
         except OSError:   # the parent's job object forbids breakaway: still detached and in its own group
-            p = subprocess.Popen([sys.executable, __file__, "_wrap", name], creationflags=(flags & ~0x01000000) if os.name == "nt" else 0, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
-        r = load(); r[name]["pid"] = p.pid; save(r)
+            p = subprocess.Popen([sys.executable, __file__, "_wrap", name], creationflags=(flags & ~0x01000000) if os.name == "nt" else 0, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=open(HOME / f"{name}.runner.log", "ab"), close_fds=True)
+        update(name, pid=p.pid)
         print(f"started {name} (runner pid {p.pid}); log {HOME / (name + '.log')}")
         return 0
     r = load()
     if c == "ls":
         for n, j in r.items():
             s = state(n, j)
-            if "--all" in a or s == "running" or s.startswith("lost"):
+            if s == "running" and j.get("queued"): s = f"queued (PC {j.get('load', '?')}% busy)"
+            elif s == "running" and j.get("paused"): s = f"paused (PC {j.get('load', '?')}% busy)"
+            if "--all" in a or s.startswith(("running", "queued", "paused", "lost")):
                 print(f"{n:24} {s:34} goal {j.get('goal', '-')!s:4} started {j['started']}  {j['cmd'][:70]}")
         return 0
     if c == "running-goals":   # (for the Stop hook) the goal of every running job, as JSON {job: goal}
@@ -134,7 +236,9 @@ def main(a):
         main(["tail", n, "15"]); return 0
     if c == "forget":
         if state(n, j) == "running": raise SystemExit("still running")
-        r.pop(n); save(r); return 0
+        with _Lock():
+            r = load(); r.pop(n, None); save(r)
+        return 0
     raise SystemExit(__doc__)
 
 

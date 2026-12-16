@@ -49,3 +49,7 @@ Several Claude accounts on one PC share the same logger: `accounts`, `account-ad
 logger never signs in or out; it only remembers which account hit its limit, so the next one picks up from the same list.
 
 MIT licence.
+
+## PC watchdog and the smart queue
+
+`jobs/jobs.py run NAME --goal N --low` queues heavy jobs: one always runs, more start while CPU, RAM and GPU stay under 90%, and the newest pause when the PC gets busier (your own games count). `watchdog/watchdog.py` (start it hidden at logon) stops process storms and has a safety mode that keeps 2 cores free for you: `python watchdog.py on|off|auto|status`.
