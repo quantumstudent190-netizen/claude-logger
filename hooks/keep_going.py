@@ -1,4 +1,4 @@
-"""Stop hook (). On every attempt to end a turn:
+"""Stop hook (owner's orders 2026-12-15). On every attempt to end a turn:
 - an open goal of this folder with no running job behind it -> refused: continue that goal (named, with its words);
 - every open goal has a job running -> allowed (waiting is not stopping), after one reminder of the mid-task rules;
 - a goal of this folder finished in the last day and nothing running -> allowed after one reminder of the end-of-task rules.
@@ -19,13 +19,13 @@ def section(name):
 
 
 def mine(session, sid):
-    """a goal belongs to the session that set it (session side, never folder side, so
+    """a goal belongs to the session that set it (owner's order 2026-12-17: session side, never folder side, so
     scheduled runs and other sessions in the same folder are never trapped by this session's goals)"""
     return bool(sid) and session == sid
 
 
 def out_of_usage(path):
-    """the account's usage limit was reached: stopping is forced, so never push ()"""
+    """the account's usage limit was reached: stopping is forced, so never push (owner's order 2026-12-17)"""
     try:
         with open(path, encoding="utf-8") as f:
             tail = f.readlines()[-12:]
@@ -109,7 +109,7 @@ def main():
               + (f" (Meanwhile {w}.)" if w else "") + (f" Other open goals here: {', '.join(str(x[0]) for x in idle[1:])}." if idle[1:] else "")
               + " Continue it now; logger goal_done only when it is completely finished.\nMid-task rules:\n" + section("MID"))
         return
-    # a running job is no excuse when other work is listed. Todos live in logger state
+    # owner's order 2026-12-16: a running job is no excuse when other work is listed. Todos live in logger state
     # (kind 'todo', key 'goal N/what', value = the step, optionally 'waits: JOB'); any todo whose job is not running blocks
     try:
         with sqlite3.connect(DB) as c:
@@ -137,18 +137,17 @@ def main():
                   "(the free part becomes its own todo) and do that part now. Todos:\n" + "\n".join(f"- [{k}] {v[:200]}" for k, v in held)
                   + "\nIf none has a free part and the mid-task rules are kept, end the turn.\n" + section("MID"))
         return
-    # a FINAL goal (logger state kind 'final', key = the project folder) outlives the goals
+    # owner's order 2026-12-16: a FINAL goal (logger state kind 'final', key = the session that set it: conversation side, never folder side, owner 2026-12-16) outlives the goals
     # under it: with no open goal of this session left, the next step toward it must be set as a new goal
     if not open_:
         try:
             with sqlite3.connect(DB) as c:
-                fin = [r for r in c.execute("SELECT key, value FROM state WHERE kind='final'").fetchall()
-                       if cwd.startswith(os.path.normcase(os.path.abspath(r[0])))]
+                fin = [r for r in c.execute("SELECT key, value FROM state WHERE kind='final'").fetchall() if mine(r[0], sid)]
         except Exception:
             fin = []
         if fin:
             log(sid, cwd, "stop refused", f"final goal open: {fin[0][0]}")
-            block(f"Do not stop: the final goal of this folder is still open: \"{fin[0][1]}\". Set the next goal toward it "
+            block(f"Do not stop: the final goal of this conversation is still open: \"{fin[0][1]}\". Set the next goal toward it "
                   "(logger.py goal \"WORDS\" \"MEANING\") with its full todo list, then work on it. When the final goal is "
                   f"truly reached: logger.py state-del final \"{fin[0][0]}\".\nMid-task rules:\n" + section("MID"))
             return
