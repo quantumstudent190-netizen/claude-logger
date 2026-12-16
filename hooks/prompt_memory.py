@@ -1,0 +1,32 @@
+"""UserPromptSubmit hook: with every prompt of the owner, a short reminder to keep the supreme memory (logger state)
+current, and what it holds now (live schedules, jobs, accounts), so both Claude accounts work from the same list."""
+import json, os, sys, time
+sys.path.insert(0, str(__import__("pathlib").Path.home() / ".claude" / "logger"))
+try:   # every request goes on the to-do list; keep_going checks that one was written since
+    _ev = json.load(sys.stdin)
+    _sid = str(_ev.get("session_id", ""))[:12]
+    if _sid:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), f"prompt-{_sid}"), "w") as _f: _f.write(str(time.time()))
+    print("TO-DO CHECK: put every goal or task in this message on the logger list now (logger.py goal ... / state todo 'goal N/what' 'step'); "
+          "if it adds nothing new, log that with logger.py write.")
+except Exception:
+    pass
+try:
+    import logger
+    rows = logger.state_get()
+    kinds = {}
+    for r in rows: kinds.setdefault(r["kind"], []).append(r["key"])
+    held = "; ".join(f"{k} ({len(v)}): {', '.join(v[:8])}" for k, v in sorted(kinds.items())) or "empty"
+    print("MEMORY CHECK (owner's standing order): before answering, update what changed: project memory files + MEMORY.md, "
+          "logger goal/log/heartbeat, and the SUPREME MEMORY (logger state_set/state_del): schedules local "
+          "(list_scheduled_tasks) and cloud (RemoteTrigger list), jobs (jobs.py ls), accounts, repos, standing facts. "
+          f"Account now: {logger.account() or '?'}. Supreme memory holds: {held}.")
+except Exception as e:
+    print(f"MEMORY CHECK: update memory, schedules and logger state (logger unreadable: {type(e).__name__})")
+
+
+try:   # an owner prompt on this account: it works again, so its usage-limit mark is cleared (logger/accounts.py)
+    import os as _o, sys as _s
+    _s.path.insert(0, _o.path.join(_o.path.expanduser("~"), ".claude", "logger")); import accounts as _a; _a.working()
+except Exception:
+    pass

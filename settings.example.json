@@ -1,0 +1,11 @@
+{
+  "mcpServers": { "logger": { "command": "python", "args": ["~/.claude/logger/logger.py", "serve"] } },
+  "hooks": {
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "python ~/.claude/hooks/prompt_memory.py" }] }],
+    "Stop":             [{ "hooks": [{ "type": "command", "command": "python ~/.claude/hooks/keep_going.py" }] }],
+    "PreToolUse":       [{ "hooks": [{ "type": "command", "command": "python ~/.claude/hooks/goal_gate.py" }] },
+                         { "matcher": "AskUserQuestion", "hooks": [{ "type": "command", "command": "python ~/.claude/hooks/afk_answer.py" }] }],
+    "PostToolUse":      [{ "hooks": [{ "type": "command", "command": "python ~/.claude/hooks/log_calls.py" }] }],
+    "SessionStart":     [{ "matcher": "compact|resume", "hooks": [{ "type": "command", "command": "python ~/.claude/hooks/after_compact.py" }] }]
+  }
+}
