@@ -131,8 +131,11 @@ def main():
             for f in os.listdir(H):
                 if f.startswith("waited-"): os.remove(os.path.join(H, f))
             open(seen, "w").close()
+            held = [(k, v) for k, v in todos if k.split("/", 1)[0].replace("goal ", "").strip() in ids]
             block("Waiting is allowed (" + "; ".join(f"goal {x[0]}: {', '.join(busy[x[0]])}" for x in waiting)
-                  + "). Before you wait, check the mid-task rules; if all are kept, end the turn.\n" + section("MID"))
+                  + "). Every todo below says it waits. Check each: if ANY part of one does not need what it waits on, split it "
+                  "(the free part becomes its own todo) and do that part now. Todos:\n" + "\n".join(f"- [{k}] {v[:200]}" for k, v in held)
+                  + "\nIf none has a free part and the mid-task rules are kept, end the turn.\n" + section("MID"))
         return
     # a FINAL goal (logger state kind 'final', key = the project folder) outlives the goals
     # under it: with no open goal of this session left, the next step toward it must be set as a new goal
