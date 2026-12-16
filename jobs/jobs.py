@@ -2,13 +2,18 @@
   jobs.py run NAME --goal N [--cwd DIR] [--low] -- COMMAND...   start detached (own process group, no Claude parent), log + exit
                                                         file; N = the open logger goal it serves (required: no job without a goal)
       --low = a heavy job, run at low priority through the smart queue: one heavy job always runs; more start only
-      while the PC's CPU, RAM and GPU all stay under 90% (the 90th percentile of the last 30 s, the owner's own use,
+      while the PC's CPU, RAM and GPU all stay under 60% (the 90th percentile of the last 30 s, the owner's own use,
       e.g. a game, included); when the PC gets busier than that, the newest heavy jobs pause until it calms down.
   jobs.py load                                          the PC's load now, as the queue sees it
   jobs.py ls [--all]                                    every job and its state (running / done / failed / lost)
   jobs.py status NAME                                   details and the log's last lines
   jobs.py tail NAME [N]                                 last N log lines
-  jobs.py done NAME                                     exit 0 when finished (for a watcher loop), 1 while running
+  jobs.py done NAME                                     exit 0 when finished (for a watcher loop), 1 while running;
+                                                        a HUNG job also gives 0, with a HANG line naming it and its log
+  jobs.py hangs                                         every running job that looks hung (exit 1 if any)
+      hung = running (not queued or paused by the queue), no new log output for JOBS_HANG_MIN minutes (default 20),
+      and its whole process tree used under 1 s of CPU in 5 s: a REPL waiting for input, a wait on a job that never
+      ends, a deadlock. A long silent compile still uses CPU, so it is not hung.
   jobs.py rearm                                         prints, for each running job, the Monitor command that watches it
   jobs.py forget NAME                                   drop a finished job from the registry
 State lives in ~/.claude/jobs/: registry.json, NAME.log, NAME.exit (written by the wrapper when the command ends)."""
@@ -92,7 +97,33 @@ def state(name, j):
     return "running" if alive(j.get("pid")) else "lost (the runner died without an exit code)"
 
 
-LIMIT, CALM, WINDOW = float(os.environ.get("JOBS_LIMIT", 90)), float(os.environ.get("JOBS_CALM", 75)), 30   # % busy above which no new heavy job starts / paused ones resume below; seconds
+HANG_MIN = float(os.environ.get("JOBS_HANG_MIN", 20))
+
+
+def hung(name, j):
+    """why the job looks hung, or None (see the doc: silent log for HANG_MIN minutes AND an idle process tree)"""
+    if state(name, j) != "running" or j.get("queued") or j.get("paused") or j.get("starting") or not j.get("child"): return None
+    log = Path(j["log"]); since = log.stat().st_mtime if log.exists() else time.mktime(time.strptime(j["started"], "%Y-%m-%d %H:%M:%S"))
+    quiet = (time.time() - since) / 60
+    if quiet < HANG_MIN: return None
+    import psutil
+    try:
+        top = psutil.Process(j["child"]); tree = [top, *top.children(recursive=True)]
+    except psutil.Error:
+        return None
+    def cpu():
+        t = 0.0
+        for q in tree:
+            try: c = q.cpu_times(); t += c.user + c.system
+            except psutil.Error: pass
+        return t
+    a = cpu(); time.sleep(5); used = cpu() - a
+    if used >= 1.0: return None
+    last = next((l for l in reversed(log.read_text(encoding="utf-8", errors="replace").splitlines()) if l.strip()), "(empty log)") if log.exists() else "(no log)"
+    return f"HANG: job {name} (goal {j.get('goal')}) has written nothing for {quiet:.0f} min and its processes are idle ({used:.1f} s CPU in 5 s). Log: {log}  last line: {last[:200]}"
+
+
+LIMIT, CALM, WINDOW = float(os.environ.get("JOBS_LIMIT", 60)), float(os.environ.get("JOBS_CALM", 50)), 30   # % busy above which no new heavy job starts / paused ones resume below; seconds
 
 
 def gpu():
@@ -223,11 +254,17 @@ def main(a):
             elif state(n, j) != "done" and not state(n, j).startswith("failed"):
                 print(f"{n}: {state(n, j)}")
         return 0
+    if c == "hangs":
+        hs = [h for x, y in r.items() if (h := hung(x, y))]
+        print("\n".join(hs) or "no hung jobs"); return 1 if hs else 0
     n = a[1] if len(a) > 1 else None
     if n not in r: raise SystemExit(f"no job named {n}")
     j = r[n]
     if c == "done":
-        return 0 if state(n, j) != "running" else 1
+        if state(n, j) != "running": return 0
+        h = hung(n, j)
+        if h: print(h); return 0   # (wakes the watcher: it points at the job)
+        return 1
     if c == "tail":
         k = int(a[2]) if len(a) > 2 else 20
         print("\n".join(Path(j["log"]).read_text(encoding="utf-8", errors="replace").splitlines()[-k:])); return 0
