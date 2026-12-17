@@ -198,7 +198,9 @@ def keep_cool(name, p):
         oldest = not others or r[name]["started"] <= r[others[0]]["started"]
         go = (not paused and b[0] > LIMIT and not oldest) or (paused and (b[0] < CALM or not others))
         if go:
-            for q in [me, *me.children(recursive=True)]:
+            try: tree = [me, *me.children(recursive=True)]
+            except psutil.Error: break      # (the job ended between the check and here: no runner crash, its exit code is kept)
+            for q in tree:
                 try: q.resume() if paused else q.suspend()
                 except psutil.Error: pass
             update(name, paused=not paused, load=round(b[0]), **({"woke": time.time()} if paused else {}))
