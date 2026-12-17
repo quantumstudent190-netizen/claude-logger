@@ -52,7 +52,8 @@ def snapshot(why=""):
     time.sleep(1)
     rows = []
     for q in ps:
-        try: rows.append((q.cpu_percent(None), q.info["memory_info"].rss / 1e9, q.info["name"]))
+        try:
+            if q.pid: rows.append((q.cpu_percent(None), q.info["memory_info"].rss / 1e9, q.info["name"]))   # (pid 0 = idle time, not a program)
         except (psutil.Error, AttributeError): pass
     cpu = ", ".join(f"{n} {c:.0f}%" for c, _, n in sorted(rows, reverse=True)[:5])
     ram = ", ".join(f"{n} {g:.1f}GB" for _, g, n in sorted(rows, key=lambda r: -r[1])[:5])
