@@ -103,21 +103,24 @@ HANG_MIN = float(os.environ.get("JOBS_HANG_MIN", 20))
 def hung(name, j):
     """why the job looks hung, or None (see the doc: silent log for HANG_MIN minutes AND an idle process tree)"""
     if state(name, j) != "running" or j.get("queued") or j.get("paused") or j.get("starting") or not j.get("child"): return None
-    log = Path(j["log"]); since = log.stat().st_mtime if log.exists() else time.mktime(time.strptime(j["started"], "%Y-%m-%d %H:%M:%S"))
+    log = Path(j["log"])   # silent since the last output, or since the job last (re)started working (queue and pauses do not count)
+    since = max(log.stat().st_mtime if log.exists() else 0, j.get("woke", 0), time.mktime(time.strptime(j["started"], "%Y-%m-%d %H:%M:%S")))
     quiet = (time.time() - since) / 60
     if quiet < HANG_MIN: return None
     import psutil
     try:
-        top = psutil.Process(j["child"]); tree = [top, *top.children(recursive=True)]
+        top = psutil.Process(j["child"])
     except psutil.Error:
         return None
     def cpu():
-        t = 0.0
-        for q in tree:
-            try: c = q.cpu_times(); t += c.user + c.system
+        t = {}
+        for q in [top, *top.children(recursive=True)]:
+            try: c = q.cpu_times(); t[q.pid] = c.user + c.system
             except psutil.Error: pass
         return t
-    a = cpu(); time.sleep(5); used = cpu() - a
+    a = cpu(); time.sleep(5); b = cpu()
+    if set(a) != set(b): return None   # a process started or ended: it is moving
+    used = sum(b[k] - a[k] for k in b)
     if used >= 1.0: return None
     last = next((l for l in reversed(log.read_text(encoding="utf-8", errors="replace").splitlines()) if l.strip()), "(empty log)") if log.exists() else "(no log)"
     return f"HANG: job {name} (goal {j.get('goal')}) has written nothing for {quiet:.0f} min and its processes are idle ({used:.1f} s CPU in 5 s). Log: {log}  last line: {last[:200]}"
@@ -163,7 +166,7 @@ def wrap(name):
             b = busy()
             update(name, load=round(b[0]))
             if b[0] < LIMIT and not any(load()[n].get("starting") for n in load() if n != name): break
-        update(name, queued=False, starting=True)
+        update(name, queued=False, starting=True, woke=time.time())
     log = open(HOME / f"{name}.log", "ab")
     flags = 0x00004000 if j.get("low") and os.name == "nt" else 0   # BELOW_NORMAL_PRIORITY_CLASS
     p = subprocess.Popen(j["cmd"], shell=True, cwd=j["cwd"], stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, creationflags=flags | (0x08000000 if os.name == "nt" else 0))
@@ -194,7 +197,7 @@ def keep_cool(name, p):
             for q in [me, *me.children(recursive=True)]:
                 try: q.resume() if paused else q.suspend()
                 except psutil.Error: pass
-            update(name, paused=not paused, load=round(b[0]))
+            update(name, paused=not paused, load=round(b[0]), **({"woke": time.time()} if paused else {}))
     return p.wait()
 
 
