@@ -162,11 +162,15 @@ def wrap(name):
     j = load()[name]
     if j.get("low"):   # the smart queue: wait until this is the only heavy job, or the PC has room
         update(name, queued=True)
-        while heavy_running(load(), name):
-            b = busy()
+        while True:   # one job leaves the queue at a time (claimed under the lock), so jobs queued together never all start together
+            b = busy() if heavy_running(load(), name) or any(load()[n].get("starting") for n in load() if n != name) else (0,)
+            with _Lock():
+                r = load()
+                free = not any(r[n].get("starting") and state(n, r[n]) == "running" for n in r if n != name)
+                if free and (not heavy_running(r, name) or b[0] < LIMIT):
+                    r[name].update(queued=False, starting=True, woke=time.time(), load=round(b[0])); save(r); break
             update(name, load=round(b[0]))
-            if b[0] < LIMIT and not any(load()[n].get("starting") for n in load() if n != name): break
-        update(name, queued=False, starting=True, woke=time.time())
+            time.sleep(2)
     log = open(HOME / f"{name}.log", "ab")
     flags = 0x00004000 if j.get("low") and os.name == "nt" else 0   # BELOW_NORMAL_PRIORITY_CLASS
     p = subprocess.Popen(j["cmd"], shell=True, cwd=j["cwd"], stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, creationflags=flags | (0x08000000 if os.name == "nt" else 0))

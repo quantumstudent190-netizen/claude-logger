@@ -28,7 +28,7 @@ def log(msg):
     HOME.mkdir(parents=True, exist_ok=True)
     with open(LOG, "a", encoding="utf-8") as f: f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
     lines = LOG.read_text(encoding="utf-8").splitlines()
-    if len(lines) > 2000: LOG.write_text("\n".join(lines[-1000:]) + "\n", encoding="utf-8")
+    if len(lines) > 20000: LOG.write_text("\n".join(lines[-10000:]) + "\n", encoding="utf-8")
 
 
 def notify(msg):
@@ -41,6 +41,22 @@ def notify(msg):
         subprocess.Popen(["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-c", ps], creationflags=0x08000000)
     except Exception:
         pass
+
+
+def snapshot(why=""):
+    """one log line: CPU, RAM, and the 5 processes using the most CPU and RAM now (what was going on, for later)"""
+    ps = list(psutil.process_iter(["name", "memory_info"]))
+    for q in ps:
+        try: q.cpu_percent(None)
+        except psutil.Error: pass
+    time.sleep(1)
+    rows = []
+    for q in ps:
+        try: rows.append((q.cpu_percent(None), q.info["memory_info"].rss / 1e9, q.info["name"]))
+        except (psutil.Error, AttributeError): pass
+    cpu = ", ".join(f"{n} {c:.0f}%" for c, _, n in sorted(rows, reverse=True)[:5])
+    ram = ", ".join(f"{n} {g:.1f}GB" for _, g, n in sorted(rows, key=lambda r: -r[1])[:5])
+    log(f"{why}CPU {psutil.cpu_percent():.0f}% RAM {psutil.virtual_memory().percent:.0f}% | top CPU: {cpu} | top RAM: {ram}")
 
 
 def mode():
@@ -99,6 +115,7 @@ def safety(on, cores):
             if p.nice() != idle: p.nice(idle)
         except psutil.Error:
             pass
+    acted = set()   # one line per job and action, not one per process
     heavy = sorted({(j["started"], n) for n, j, _ in procs if j.get("low")})
     ram = psutil.virtual_memory().percent
     for k, (_, n) in enumerate(heavy):   # the oldest heavy job always runs
@@ -106,10 +123,12 @@ def safety(on, cores):
         for m, j, p in procs:
             if m != n: continue
             try:
-                if pause and p.status() != psutil.STATUS_STOPPED: p.suspend(); log(f"RAM {ram:.0f}%: paused job {n}")
-                elif not pause and p.status() == psutil.STATUS_STOPPED and not j.get("paused"): p.resume(); log(f"resumed job {n}")
+                if pause and p.status() != psutil.STATUS_STOPPED: p.suspend(); acted.add(f"RAM {ram:.0f}%: paused job {n}")
+                elif not pause and p.status() == psutil.STATUS_STOPPED and not j.get("paused"): p.resume(); acted.add(f"resumed job {n}")
             except psutil.Error:
                 pass
+    for a in sorted(acted): log(a)
+    if acted: snapshot("  ")
 
 
 def run():
@@ -121,15 +140,16 @@ def run():
     me.write_text(str(os.getpid()))
     psutil.Process().nice(psutil.HIGH_PRIORITY_CLASS)   # it must still run when everything else is stuck
     cores, seen, births, on, load = psutil.cpu_count(), set(psutil.pids()), defaultdict(deque), False, deque(maxlen=15)
-    log("watchdog started")
+    log("watchdog started"); last = 0
     while True:
         try:
             storm_guard(seen, births)
             load.append(max(psutil.cpu_percent(), psutil.virtual_memory().percent))
             avg, m = sum(load) / len(load), mode()
             want = m == "on" or (m == "auto" and (avg > BUSY_ON or (on and avg > BUSY_OFF)))
-            if want != on: log(f"safety mode {'on' if want else 'off'} (mode {m}, PC {avg:.0f}% busy)"); on = want
+            if want != on: log(f"safety mode {'on' if want else 'off'} (mode {m}, PC {avg:.0f}% busy)"); on = want; snapshot("  ")
             safety(on, cores)
+            if time.time() - last >= (60 if avg >= 70 else 600): snapshot(); last = time.time()   # every minute while busy, else every 10
         except Exception as e:
             log(f"error: {e}")
         time.sleep(2)
