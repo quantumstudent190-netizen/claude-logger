@@ -53,3 +53,18 @@ MIT licence.
 ## PC watchdog and the smart queue
 
 `jobs/jobs.py run NAME --goal N --low` queues heavy jobs: one always runs, more start while CPU, RAM and GPU stay under 90%, and the newest pause when the PC gets busier (your own games count). `watchdog/watchdog.py` (start it hidden at logon) stops process storms and has a safety mode that keeps 2 cores free for you: `python watchdog.py on|off|auto|status`.
+
+## Timers
+
+A message for Claude at a PC-clock time or after a countdown, once or repeating:
+
+    python logger/logger.py timer 09:00 "check the overnight jobs" --repeat weekdays
+    python logger/logger.py timer 35m "look at the build"            # once
+    python logger/logger.py timer 7PM "evening report" --repeat yes  # daily at 19:00
+    python logger/logger.py timer 2h "stretch" --repeat yes          # every 2 hours
+    python logger/logger.py timers / timer-del ID
+
+`--repeat`: daily, weekly, monthly, yearly, weekdays, weekends, day names (`mon,fri`), `every 3 days`, `every 45m`.
+Delivery: run `logger.py --session ID timer-watch` as a Claude Code Monitor (it prints the message and ends, which
+wakes Claude); the prompt hook also lists due and upcoming timers. Timers only message Claude; they never run anything.
+MCP tools: timer_set, timer_list, timer_del.

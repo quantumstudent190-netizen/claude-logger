@@ -212,6 +212,42 @@ def state_del(kind, key):
     return {"removed": n}
 
 
+# Enforced context: kind=context entries are printed with EVERY owner prompt (hooks/prompt_memory.py) so each
+# session always holds them. Defaults ship ready-made; a value "file:PATH#SECTION" is read live from that file.
+DEFAULT_CONTEXT = {
+    "mid-task": "file:~/.claude/hooks/directives.md#MID",
+    "startup-skills": "New codebase project or big task, BEFORE any plan or code: 1 /laziness (reuse what exists), "
+        "2 /ponytail (smallest code), 3 /generalize (reach every case), 4 /robustness (never a quiet wrong answer), "
+        "5 Spec Kit if the goal is vague: `specify init . --ai claude` then /speckit.specify -> /speckit.clarify -> "
+        "/speckit.plan -> /speckit.tasks -> /speckit.implement. Finishing code: /untangle-codebase, /ponytail, "
+        "/ponytail-review, /ponytail-audit, /generalize, /ship-everywhere.",
+    "context-mode": "Big outputs (logs, test runs, web pages, JSON): run them through the context-mode plugin tools "
+        "(ctx_execute / ctx_fetch_and_index / ctx_search) so only the answer enters context. Check: /context-mode:ctx-doctor.",
+}
+
+
+def context(seed=True):
+    """the enforced context every session must hold: kind=context entries (defaults seeded if missing), file: values read live"""
+    if seed:
+        have = {r["key"] for r in state_get("context")}
+        for k, v in DEFAULT_CONTEXT.items():
+            if k not in have: state_set("context", k, v, "logger-default")
+    out = {}
+    for r in state_get("context"):
+        v = r["value"]
+        if v.startswith("file:"):
+            path, _, sec = v[5:].partition("#")
+            try:
+                t = Path(path).expanduser().read_text(encoding="utf-8")
+                if sec:
+                    t = t.split(f"## {sec}", 1)[1].split("\n## ", 1)[0]
+                v = t.strip()
+            except Exception as e:
+                v = f"(unreadable {v}: {type(e).__name__})"
+        out[r["key"]] = v
+    return out
+
+
 def call_log(tool, summary="", ok=1, project=None, session=None):
     """one tool call, as the PostToolUse hook writes it (any session, any account)"""
     c = db()
@@ -236,11 +272,10 @@ OPS = {"goal_set": goal_set, "goal_get": goal_get, "goal_done": goal_done, "log_
        "state_set": state_set, "state_get": state_get, "state_del": state_del, "calls_recent": calls_recent, "call_log": call_log}
 
 
-def _accounts(name):
-    """an accounts.py function as an MCP tool (same name, arguments and description)"""
+def _accounts(name, mod="accounts"):
+    """a function of a module next to this file (accounts.py, timers.py) as an MCP tool (same arguments and description)"""
     sys.path.insert(0, str(Path(__file__).parent))
-    import accounts
-    f = getattr(accounts, name)
+    f = getattr(__import__(mod), name)
     def op(**k): return f(**k)
     op.__doc__, op.__signature__ = f.__doc__, __import__("inspect").signature(f)
     return op
@@ -248,6 +283,8 @@ def _accounts(name):
 
 for _n, _f in (("accounts", "listing"), ("account_add", "add"), ("account_del", "remove"), ("limit_hit", "limit_hit")):
     OPS[_n] = _accounts(_f)
+for _n, _f in (("timer_set", "set_timer"), ("timer_list", "list_timers"), ("timer_del", "del_timer")):
+    OPS[_n] = _accounts(_f, "timers")
 
 
 # ---------------------------------------------------------------- MCP server
@@ -334,13 +371,19 @@ def cli(argv):
     sd = s.add_parser("state-del", help="remove a live thing"); sd.add_argument("kind"); sd.add_argument("key")
     cl = s.add_parser("call", help="log a tool call"); cl.add_argument("tool"); cl.add_argument("summary", nargs="?", default=""); cl.add_argument("--fail", action="store_true")
     cr = s.add_parser("calls", help="latest tool calls"); cr.add_argument("n", nargs="?", type=int, default=50); cr.add_argument("--tool", default=""); cr.add_argument("--query", default="")
+    s.add_parser("context", help="the enforced context printed with every prompt (set: state context KEY VALUE)")
     s.add_parser("accounts", help="Claude accounts in the rotation: active, free, free again at")
     aa = s.add_parser("account-add", help="add an account (its e-mail) to the rotation"); aa.add_argument("email")
     ad = s.add_parser("account-del", help="remove an account from the rotation"); ad.add_argument("email")
+    tm = s.add_parser("timer", help="message Claude at a PC-clock time or after a countdown: WHEN MESSAGE [--repeat R] (see timers.py)"); tm.add_argument("when"); tm.add_argument("message"); tm.add_argument("--repeat", default="")
+    s.add_parser("timers", help="every timer and its next firing (local PC time)")
+    tdl = s.add_parser("timer-del", help="remove a timer"); tdl.add_argument("timer")
+    td = s.add_parser("timers-due", help="timers due now (taken: moved on or removed)"); td.add_argument("--peek", action="store_true")
+    s.add_parser("timer-watch", help="wait for this session's next due timer, print it, end (run it as a Monitor: it wakes Claude)")
     s.add_parser("limit-hit", help="the signed-in account reached its usage limit: mark it, name the next free one")
     o = a.parse_args(argv)
     sys.path.insert(0, str(Path(__file__).parent))
-    import accounts
+    import accounts, timers
     if o.cmd == "serve":
         return serve()
     S = o.session
@@ -353,9 +396,12 @@ def cli(argv):
            "goal-done": lambda: goal_done(o.goal),
            "state": lambda: state_set(o.kind, o.key, o.value, S), "states": lambda: state_get(o.kind, o.key, o.query),
            "state-del": lambda: state_del(o.kind, o.key), "call": lambda: call_log(o.tool, o.summary, not o.fail, None, S),
-           "calls": lambda: calls_recent(o.n, o.tool, o.query),
+           "calls": lambda: calls_recent(o.n, o.tool, o.query), "context": lambda: context(),
            "accounts": lambda: accounts.listing(), "account-add": lambda: accounts.add(o.email),
-           "account-del": lambda: accounts.remove(o.email), "limit-hit": lambda: accounts.limit_hit()}[o.cmd]()
+           "account-del": lambda: accounts.remove(o.email), "limit-hit": lambda: accounts.limit_hit(),
+           "timer": lambda: timers.set_timer(o.when, o.message, o.repeat, S), "timers": lambda: timers.list_timers(),
+           "timer-del": lambda: timers.del_timer(o.timer), "timers-due": lambda: timers.due(who(S), not o.peek),
+           "timer-watch": lambda: timers.watch(who(S))}[o.cmd]()
     print(json.dumps(out, indent=1, ensure_ascii=False))
 
 

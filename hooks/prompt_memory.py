@@ -41,3 +41,14 @@ try:   # an owner prompt on this account: it works again, so its usage-limit mar
     _s.path.insert(0, _o.path.join(_o.path.expanduser("~"), ".claude", "logger")); import accounts as _a; _a.working()
 except Exception:
     pass
+
+try:   # timers (logger timers.py): due ones and the next few, so Claude sees them with every owner prompt
+    import timers as _tm
+    from datetime import datetime as _dt
+    _all = _tm.all_timers()
+    if _all:
+        _now = _dt.now()
+        print("TIMERS (PC clock " + _now.strftime("%H:%M") + "): " + "; ".join(
+            f"{'DUE ' if _dt.fromisoformat(t['at']) <= _now else ''}{t['id']} {t['at'][5:16].replace('T', ' ')} ({t['repeat'] or 'once'}): {t['message'][:120]}" for t in _all[:6]))
+except Exception as e:
+    print(f"TIMERS unreadable: {type(e).__name__}")
