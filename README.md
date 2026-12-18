@@ -1,3 +1,5 @@
+> **Moved:** this project is now part of [Claude+](https://github.com/quantumstudent190-netizen/claude-plus) (logger + account switcher in one tool). New work happens there.
+
 # claude-logger
 
 A shared notebook, to-do list and finish line for every Claude Code session on one computer. Plain Python, one SQLite
